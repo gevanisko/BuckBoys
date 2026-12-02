@@ -83,9 +83,17 @@ bool buck_regulate(float vin, float d_vout, float vout) {
     return fabsf(error) <= VOUT_TOL; //return float abs error is less than or equal to our tolerance of 50mV
 }
 
+
 //disabling buck if needed
 void buck_disable(void) {
-    pwm_set_chan_level(slice, chan, 0);
+    pwm_set_chan_level(slice, chan, 0);   // takes effect at the end of this cycle
+    sleep_us(20);                         // wait > 1 PWM period (10 us) so 0 % is applied
     pwm_set_enabled(slice, false);
+
+    // Take the pin away from the PWM and hold it low, so it can't be left high
+    gpio_set_function(PWM_PIN, GPIO_FUNC_SIO);
+    gpio_set_dir(PWM_PIN, GPIO_OUT);
+    gpio_put(PWM_PIN, 0);
+
     trim = 0.0f;
 }
