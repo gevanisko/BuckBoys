@@ -6,6 +6,7 @@
 //        D   = cancel (only while the output is already running)
 //   3. Run: closed-loop regulation, dashboard on the TFT, CSV log on the SD card
 //        D   = type a new output voltage (output keeps running meanwhile)
+//        A   = SD card: stop logging so it's safe to remove / start a new log
 //   4. Faults (overcurrent, overvoltage, input lost, overtemperature) switch the
 //      output off; press D to enter a voltage and restart.
 
@@ -53,6 +54,21 @@
 
 #define ENTRY_MAX       5       // max characters typed, e.g. "4.95"
 
+// Current-sense gain calibration (per board): true current = reading x gain.
+// Find it by comparing a multimeter in series with the LCD reading:
+//   gain = meter / LCD   (e.g. Iout: 140 mA meter / 149 mA LCD = 0.94)
+#define IIN_GAIN        1.000f  // not measured yet: compare Iin to a meter and update
+#define IOUT_GAIN       0.940f  // board 2: 45/48 and 140/149 mA -> 0.94
+
+// Voltage-sense gain calibration (per board): gain = meter / LCD.
+// Measure with the meter AT THE BOARD's terminals, not the supply's display.
+#define VIN_GAIN        1.000f  // e.g. meter 5.95 V / LCD 5.90 V = 1.0085
+#define VOUT_GAIN       1.000f  // Vout already matches the meter
+
+// Current-sense zero calibration (done at startup with the output off)
+#define CAL_SAMPLES     32      // 32 captures x ~11 ms = ~0.35 s of averaging
+#define CAL_MAX_OFFSET  0.10f   // A: a bigger "offset" means real current is flowing
+
 // ---------------- State ----------------
 typedef enum { OUT_OFF, OUT_RUNNING, OUT_FAULT } out_state_t;
 
@@ -68,9 +84,14 @@ static int   entry_len        = 0;
 static char  entry_error[32]  = "";
 
 static adc_readings_t r;                // latest averaged readings
+static float iin_offset       = 0.0f;   // A, subtracted from every Iin reading
+static float iout_offset      = 0.0f;   // A, subtracted from every Iout reading
 static bool  temp_ok          = false;
 static float temp_c           = 0.0f;
-static bool  sd_ok            = false;
+typedef enum { SD_NONE, SD_LOGGING, SD_EJECTED } sd_state_t;
+static sd_state_t sd_state    = SD_NONE;
+static char  sd_msg[26]       = "";     // temporary SD message on screen
+static uint32_t sd_msg_until  = 0;
 
 // ---------------- Measurements ----------------
 static void measure(void)
@@ -78,6 +99,52 @@ static void measure(void)
     adc_start_capture();
     while (!adc_capture_done()) { }      // ~11 ms
     adc_buf_average(&r);
+
+    // Remove the current offsets found at startup, then correct each sensor's gain.
+    // Everything else (display, efficiency, faults, SD log) uses these values.
+    r.iin  = (r.iin  - iin_offset)  * IIN_GAIN;
+    r.iout = (r.iout - iout_offset) * IOUT_GAIN;
+    r.vin  *= VIN_GAIN;
+    r.vout *= VOUT_GAIN;
+}
+
+// With the output OFF no real current flows, so whatever Iin/Iout read is
+// the INA + ADC offset. Average it and subtract it from then on.
+static void calibrate_current_zero(void)
+{
+    tft_fill_screen(TFT_BLACK);
+    tft_draw_string(10, 10, "CURRENT ZERO CAL", TFT_WHITE, TFT_BLACK, 2);
+    tft_draw_string(10, 40, "Output off, measuring...", TFT_GRAY, TFT_BLACK, 2);
+
+    iin_offset  = 0.0f;
+    iout_offset = 0.0f;
+
+    float sum_in = 0.0f, sum_out = 0.0f;
+    for (int i = 0; i < CAL_SAMPLES; i++) {
+        measure();
+        sum_in  += r.iin;
+        sum_out += r.iout;
+    }
+    // measure() already applied the gain, so these are offsets in true amps
+    float in_off  = sum_in  / CAL_SAMPLES;
+    float out_off = sum_out / CAL_SAMPLES;
+
+    // Only accept small offsets; a large value means current is really flowing
+    if (fabsf(in_off) <= CAL_MAX_OFFSET) {
+        iin_offset = in_off / IIN_GAIN;       // stored before-gain, like raw readings
+        tft_printf(10, 80, TFT_GREEN, TFT_BLACK, 2, "Iin  offset %+6.1f mA", in_off * 1000.0f);
+    } else {
+        tft_printf(10, 80, TFT_ORANGE, TFT_BLACK, 2, "Iin  %+6.1f mA: NOT used", in_off * 1000.0f);
+    }
+
+    if (fabsf(out_off) <= CAL_MAX_OFFSET) {
+        iout_offset = out_off / IOUT_GAIN;
+        tft_printf(10, 105, TFT_GREEN, TFT_BLACK, 2, "Iout offset %+6.1f mA", out_off * 1000.0f);
+    } else {
+        tft_printf(10, 105, TFT_ORANGE, TFT_BLACK, 2, "Iout %+6.1f mA: NOT used", out_off * 1000.0f);
+    }
+
+    sleep_ms(2000);
 }
 
 static void update_temp(void)
@@ -106,6 +173,62 @@ static float max_setpoint(float vin)
 static uint32_t now_ms(void)
 {
     return to_ms_since_boot(get_absolute_time());
+}
+
+// ---------------- SD card ----------------
+#define SD_MSG_MS 3000          // how long SD messages stay on screen
+
+static bool sd_logging(void)
+{
+    return sd_state == SD_LOGGING;
+}
+
+static const char *sd_label(void)
+{
+    switch (sd_state) {
+        case SD_LOGGING: return "OK";
+        case SD_EJECTED: return "EJ";   // ejected: safe to remove
+        default:         return "--";
+    }
+}
+
+static uint16_t sd_color(void)
+{
+    if (sd_state == SD_LOGGING) return TFT_GREEN;
+    if (sd_state == SD_EJECTED) return TFT_CYAN;
+    return TFT_GRAY;
+}
+
+static void show_sd_msg(const char *msg)
+{
+    snprintf(sd_msg, sizeof sd_msg, "%s", msg);
+    sd_msg_until = now_ms() + SD_MSG_MS;
+}
+
+static bool sd_msg_active(void)
+{
+    return (int32_t)(sd_msg_until - now_ms()) > 0;
+}
+
+// A key: stop logging (safe to remove) or start a new log file
+static void sd_toggle(void)
+{
+    if (sd_state == SD_LOGGING) {
+        sd_log_close();                  // writes everything and closes the file
+        sd_state = SD_EJECTED;
+        show_sd_msg("SD: safe to remove");
+    } else {
+        // takes up to ~1 s if no card is inserted; the output keeps its last duty
+        if (sd_log_init()) {
+            sd_state = SD_LOGGING;
+            char msg[26];
+            snprintf(msg, sizeof msg, "SD: logging %s", sd_log_name());
+            show_sd_msg(msg);
+        } else {
+            sd_state = SD_NONE;
+            show_sd_msg("SD: no card found");
+        }
+    }
 }
 
 // ---------------- Output control ----------------
@@ -174,10 +297,12 @@ static void draw_entry_live(void)
     else
         tft_printf(10, 58, TFT_GRAY, TFT_BLACK, 2, "%-25s", "Output OFF");
 
-    if (temp_ok)
-        tft_printf(10, 220, TFT_GRAY, TFT_BLACK, 2, "Temp %5.1f C   SD %-6s", temp_c, sd_ok ? "OK" : "--");
+    if (sd_msg_active())
+        tft_printf(10, 220, TFT_CYAN, TFT_BLACK, 2, "%-25s", sd_msg);
+    else if (temp_ok)
+        tft_printf(10, 220, TFT_GRAY, TFT_BLACK, 2, "Temp %5.1f C   SD %-6s", temp_c, sd_label());
     else
-        tft_printf(10, 220, TFT_GRAY, TFT_BLACK, 2, "Temp   --     SD %-6s", sd_ok ? "OK" : "--");
+        tft_printf(10, 220, TFT_GRAY, TFT_BLACK, 2, "Temp   --     SD %-6s", sd_label());
 }
 
 static void draw_entry_screen(void)
@@ -189,7 +314,9 @@ static void draw_entry_screen(void)
     tft_draw_string(10, 158, "0-9 digits   * = .", TFT_GRAY, TFT_BLACK, 2);
     tft_draw_string(10, 178, "# = enter    C = clear", TFT_GRAY, TFT_BLACK, 2);
     if (out_state == OUT_RUNNING)
-        tft_draw_string(10, 198, "D = cancel", TFT_GRAY, TFT_BLACK, 2);
+        tft_draw_string(10, 198, "D = cancel   A = SD", TFT_GRAY, TFT_BLACK, 2);
+    else
+        tft_draw_string(10, 198, "A = SD eject/start", TFT_GRAY, TFT_BLACK, 2);
 
     draw_entry_field();
     draw_entry_live();
@@ -200,7 +327,7 @@ static void draw_dashboard_layout(void)
 {
     tft_fill_screen(TFT_BLACK);
     tft_draw_string(10, 4, "BUCK", TFT_WHITE, TFT_BLACK, 3);
-    tft_draw_string(10, 34, "D = new voltage", TFT_GRAY, TFT_BLACK, 2);
+    tft_draw_string(10, 34, "D = new V   A = SD", TFT_GRAY, TFT_BLACK, 2);
     tft_draw_hline(0, 54, tft_width(), TFT_GRAY);
 
     tft_draw_string(10,  62, "INPUT",  TFT_CYAN,   TFT_BLACK, 2);
@@ -224,7 +351,7 @@ static void draw_dashboard_values(void)
 
     // Header: setpoint and SD status
     tft_printf(100, 10, TFT_WHITE, TFT_BLACK, 2, "SET %4.2fV", target);
-    tft_printf(240, 10, sd_ok ? TFT_GREEN : TFT_GRAY, TFT_BLACK, 2, "SD %s", sd_ok ? "OK" : "--");
+    tft_printf(240, 10, sd_color(), TFT_BLACK, 2, "SD %s", sd_label());
 
     // Input / output columns
     tft_printf(10,  85,  TFT_WHITE, TFT_BLACK, 2, "%6.2f V", r.vin);
@@ -253,6 +380,8 @@ static void draw_dashboard_values(void)
         char msg[32];
         snprintf(msg, sizeof msg, "FAULT: %s (D)", fault_msg);
         tft_printf(10, 220, TFT_RED, TFT_BLACK, 2, "%-25s", msg);
+    } else if (sd_msg_active()) {
+        tft_printf(10, 220, TFT_CYAN, TFT_BLACK, 2, "%-25s", sd_msg);
     } else if (out_state == OUT_OFF) {
         tft_printf(10, 220, TFT_GRAY, TFT_BLACK, 2, "%-25s", "OUTPUT OFF");
     } else if (setpoint != target) {
@@ -313,6 +442,13 @@ static void submit_entry(void)
 
 static void handle_key(char key)
 {
+    if (key == 'A') {                    // SD eject / restart, on either screen
+        sd_toggle();
+        if (entering) draw_entry_live();
+        else          draw_dashboard_values();
+        return;
+    }
+
     if (!entering) {                     // dashboard: only D does something
         if (key == 'D') start_entry();
         return;
@@ -351,7 +487,7 @@ static void handle_key(char key)
 // ---------------- Logging ----------------
 static void log_row(void)
 {
-    if (!sd_ok) return;
+    if (!sd_logging()) return;
 
     log_record_t rec = {
         .time_ms    = now_ms(),
@@ -365,8 +501,11 @@ static void log_row(void)
         .temp_c     = temp_ok ? temp_c : NAN,
     };
 
-    if (!sd_log_write(&rec))
-        sd_ok = false;                   // card removed or full: stop trying
+    if (!sd_log_write(&rec)) {
+        sd_log_close();                  // card removed or full: stop trying
+        sd_state = SD_NONE;
+        show_sd_msg("SD: write failed");
+    }
 }
 
 // ---------------- Main ----------------
@@ -385,10 +524,12 @@ int main(void)
     buck_pwm_init();                     // PWM at 0 %
     keypad_init_pins();
     keypad_init_timer();
-    sd_ok = sd_log_init();
+    sd_state = sd_log_init() ? SD_LOGGING : SD_NONE;
 
-    tft_printf(10, 40, sd_ok ? TFT_GREEN : TFT_ORANGE, TFT_BLACK, 2,
-               sd_ok ? "SD: logging to %s" : "SD: no card%s", sd_ok ? sd_log_name() : "");
+    if (sd_logging())
+        tft_printf(10, 40, TFT_GREEN, TFT_BLACK, 2, "SD: logging to %s", sd_log_name());
+    else
+        tft_draw_string(10, 40, "SD: no card", TFT_ORANGE, TFT_BLACK, 2);
     update_temp();
     tft_draw_string(10, 64, temp_ok ? "Temp sensor: OK" : "Temp sensor: not found",
                     temp_ok ? TFT_GREEN : TFT_ORANGE, TFT_BLACK, 2);
@@ -400,17 +541,25 @@ int main(void)
         tft_fill_screen(TFT_BLACK);
         tft_draw_string(10, 10, "WAITING FOR INPUT", TFT_ORANGE, TFT_BLACK, 2);
         tft_printf(10, 40, TFT_GRAY, TFT_BLACK, 2, "Need %.1f - %.1f V", VIN_MIN, VIN_MAX);
+        tft_draw_string(10, 140, "All channels:", TFT_GRAY, TFT_BLACK, 2);
         while (r.vin < VIN_MIN || r.vin > VIN_MAX) {
-            tft_printf(10, 80, TFT_WHITE, TFT_BLACK, 4, "%5.2f V", r.vin);
+            tft_printf(10, 70, TFT_WHITE, TFT_BLACK, 4, "Vin %5.2f V", r.vin);
+            // Voltage actually at the Vin ADC pin (divider 100k/33k -> x 33/133)
+            tft_printf(10, 110, TFT_GRAY, TFT_BLACK, 2, "Vin ADC pin %5.3f V", r.vin * (33.0f / 133.0f));
+            tft_printf(10, 165, TFT_WHITE, TFT_BLACK, 2, "Iin %6.3f A  Iout %6.3f A", r.iin, r.iout);
+            tft_printf(10, 190, TFT_WHITE, TFT_BLACK, 2, "Vout %5.2f V", r.vout);
             sleep_ms(DISPLAY_MS);
             measure();
         }
     }
 
-    // 2. Ask for the output voltage
+    // 2. Zero the current sensors while the output is still off
+    calibrate_current_zero();
+
+    // 3. Ask for the output voltage
     start_entry();
 
-    // 3. Run forever: measure -> keys -> regulate -> display -> log
+    // 4. Run forever: measure -> keys -> regulate -> display -> log
     uint32_t next_draw = now_ms();
     uint32_t next_log  = now_ms();
 
