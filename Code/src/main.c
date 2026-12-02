@@ -444,4 +444,37 @@ int main(void)
                 next_log = now + LOG_MS;
         }
     }
+
+    // 3. Enable and soft-start
+    set_status("Enabling...", TFT_WHITE);
+    gpio_put(BUCK_EN_PIN, 1);
+    sleep_ms(10);                        // let the gate driver wake up
+    buck_soft_start(r.vin, D_VOUT);      // ramps 0 -> ~55 % over ~13 ms
+
+    // 4. Run
+    uint32_t next_draw = to_ms_since_boot(get_absolute_time());
+    while (true) {
+        measure(&r);
+
+        if (r.iout > IOUT_LIMIT) fault("FAULT: overcurrent", &r);
+        if (r.vout > VOUT_OV)    fault("FAULT: overvoltage", &r);
+        if (r.vin  < VIN_LOST)   fault("FAULT: Vin lost", &r);
+
+#if CLOSED_LOOP
+        bool ok = buck_regulate(r.vin, D_VOUT, r.vout);
+#else
+        bool ok = fabsf(r.vout - D_VOUT) <= 0.1f;
+#endif
+
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if ((int32_t)(now - next_draw) >= 0) {
+            update_temp();               // I2C read only here, keeps the control loop fast
+            if (temp_ok && temp_c > TEMP_LIMIT) fault("FAULT: overtemperature", &r);
+
+            draw_readings(&r);
+            if (ok) set_status("IN REGULATION", TFT_GREEN);
+            else    set_status("Adjusting...", TFT_YELLOW);
+            next_draw = now + DISPLAY_MS;
+        }
+    }
 }
